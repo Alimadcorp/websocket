@@ -4,371 +4,27 @@ const http = require("http");
 
 const port = 8392;
 const LOG = false;
-const PRODUCER_PASSWORD = process.env.LOG_PASSWORD;
-const SLACK_TOKEN = process.env.SLACK_TOKEN;
 const app = express();
 const server = http.createServer(app);
-let lastIcon = {};
-let lastActivity = {};
-let actConnected = [];
-let actAuthed = [];
-
-function prettyDate(d) {
-  const now = new Date();
-  const days = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-  ];
-  const months = [
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-  ];
-
-  const pad = (n) => n.toString().padStart(2, "0");
-  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-
-  const isSameDay = (a, b) =>
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate();
-
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-
-  if (isSameDay(d, now)) return `Today at ${time}`;
-
-  if (isSameDay(d, yesterday)) return `Yesterday at ${time}`;
-
-  const diffYears = now.getFullYear() !== d.getFullYear();
-
-  if (!diffYears) {
-    const diffDays = Math.floor((now - d) / 86400000);
-    if (diffDays < 7) return `${days[d.getDay()]} at ${time}`;
-    return `${months[d.getMonth()]} ${pad(d.getDate())} at ${time}`;
-  }
-
-  return `${months[d.getMonth()]} ${pad(
-    d.getDate(),
-  )}, ${d.getFullYear()} at ${time}`;
-}
-
-const appMap = {
-  chrome: ":chrome:",
-  brave: ":brave:",
-  code: ":vsc:",
-  discord: ":discord:",
-  "whatsapp.root": ":whatsapp:",
-  slack: ":slack:",
-  windowsterminal: ":terminal:",
-  explorer: ":file-explorer:",
-  searchhost: ":windows11:",
-  shellhost: ":windows11:",
-  spotify: ":spotify_logo:",
-  idman: ":idman:",
-  zoom: ":zoom-new:",
-  notepad: ":tw_spiral_note_pad:",
-  githubdesktop: ":github:",
-  blender: ":blender-new:",
-  processing: ":processing:",
-  applicationframehost: ":settings:",
-  javaw: ":minecraft:",
-  taskmgr: ":task-manager:",
-  "mpc-hc64": ":movie_night:",
-  offline: ":offline:",
-};
-
-let lastSent = { text: "", emoji: "" };
-let lastRun = 0;
-let pending = null;
-
-function setStatus(dat, must = false) {
-  pending = dat;
-  const now = Date.now();
-  if (now - lastRun < 10_000 && !must) return;
-  lastRun = now;
-  flushStatus(must);
-}
-
-function cleanUtf8(str) {
-  if (!str) return "";
-  return Buffer.from(str, "utf8")
-    .toString("utf8")
-    .replace(/[\u0000-\u001F\u007F]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function flushStatus(long = false) {
-  if (!pending) return;
-
-  let { windowName, status } = pending;
-  pending = null;
-  if (status) {
-    if (status.trim().toLowerCase().endsWith("- slack - brave")) {
-      windowName = "slack";
-    } else if (status.trim().toLowerCase().endsWith("- discord - brave")) {
-      windowName = "discord";
-    }
-  }
-
-  const emoji = appMap[windowName?.toLowerCase()] || ":quentem-online:";
-  console.log(emoji, windowName?.toLowerCase());
-
-  if (lastSent.text === status && lastSent.emoji === emoji) {
-    LOG && console.log("[slack] skipped (unchanged)", { status, emoji });
-    return;
-  }
-
-  LOG && console.log("[slack] setting", { status, emoji });
-
-  const safeStatus = cleanUtf8(status);
-  const safeEmoji = cleanUtf8(emoji);
-  const now = Math.floor(Date.now() / 1000);
-
-  try {
-    let r = await fetch("https://slack.com/api/users.profile.set", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${SLACK_TOKEN}`,
-        "Content-Type": "application/json; charset=utf-8",
-      },
-      body: JSON.stringify({
-        profile: {
-          status_text: safeStatus,
-          status_emoji: safeEmoji,
-          status_expiration: long ? 0 : now + 600,
-        },
-      }),
-    });
-
-    let b = await r.json();
-    LOG && console.log("[Slack] status", b);
-
-    lastSent = { text: safeStatus, emoji: safeEmoji };
-  } catch (e) {
-    console.error("[slack] failed", e);
-  }
-}
 
 const channels = new Map();
 const clients = new Map();
-const channelState = new Map(); // name -> {}
-let producerSocket = [];
+const channelState = new Map(); 
 
 const wss = new WebSocket.Server({ noServer: true });
 
 server.on("upgrade", (req, socket, head) => {
   if (req.url === "/socket") {
-    wss.handleUpgrade(req, socket, head, (ws) => handleProducer(ws, req));
+    socket.destroy();
   } else {
     wss.handleUpgrade(req, socket, head, (ws) => handleClient(ws, req));
   }
 });
 
-function handleProducer(ws, req) {
-  function clientCount() {
-    let n = 0;
-    wss.clients.forEach((c) => {
-      if (!c.isAuthenticated && c.readyState === WebSocket.OPEN) n++;
-    });
-    return n;
-  }
-  ws.isProducer = false;
-  ws.isAuthenticated = false;
-  ws.produceSub = true;
-  ws.synced = false;
-  ws.device = "";
-  const ip = clientIP(req).replaceAll('"', "");
-  actConnected.push(ip);
-  ws.ipA = ip;
-  ws.send(
-    JSON.stringify({
-      type: "init",
-      devices: producerSocket,
-      data: lastActivity,
-    }),
-  );
-  wss.clients.forEach((c) => {
-    if (c.produceSub && c.readyState === WebSocket.OPEN) {
-      c.send(
-        JSON.stringify({
-          type: "new",
-          clients: clientCount(),
-        }),
-      );
-    }
-  });
-
-  ws.on("message", (msgRaw) => {
-    let msg;
-    try {
-      msg = JSON.parse(msgRaw.toString("utf8"));
-    } catch {
-      return;
-    }
-    if (
-      (msg.device && msg.device != "ALIMAD-PC") ||
-      (msg.data?.device && msg.data.device != "ALIMAD-PC")
-    )
-      console.log(JSON.stringify(msg));
-    if (msg.type === "auth") {
-      if (msg.password === PRODUCER_PASSWORD) {
-        ws.isProducer = true;
-        ws.isAuthenticated = true;
-        ws.produceSub = false;
-        ws.device = msg.device;
-        producerSocket.push(msg.device);
-        actAuthed.push(ip);
-        ws.send(
-          JSON.stringify({ type: "auth_ok", device: msg.device || null }),
-        );
-        wss.clients.forEach((c) => {
-          if (c.produceSub && c.readyState === WebSocket.OPEN) {
-            c.send(
-              JSON.stringify({
-                type: "new",
-                clients: clientCount(),
-              }),
-            );
-          }
-        });
-        return;
-      } else {
-        ws.send(JSON.stringify({ type: "auth_failed" }));
-        ws.close();
-        return;
-      }
-    }
-
-    if (ws.isProducer && ws.isAuthenticated && msg.type === "screenshot") {
-      const broadcastMsg = {
-        type: "screenshot",
-        data: msg.data,
-        device: ws.device,
-        timestamp: new Date(),
-      };
-
-      wss.clients.forEach((c) => {
-        if (c !== ws && !c.isAuthenticated && c.readyState === WebSocket.OPEN) {
-          c.send(JSON.stringify(broadcastMsg));
-        }
-      });
-    }
-
-    if (msg.type == "request") {
-      wss.clients.forEach((c) => {
-        if (
-          c.device == msg.device &&
-          c.isAuthenticated &&
-          c.readyState === WebSocket.OPEN
-        ) {
-          c.send(JSON.stringify({ type: "request", device: msg.device }));
-        }
-      });
-    }
-
-    if (ws.isProducer && ws.isAuthenticated) {
-      if (msg.type === "sample" || msg.type === "aggregate") {
-        msg.data.ip = ip;
-        msg.data.device = ws.device;
-        if (msg.data.icon && msg.data.icon.trim() && msg.data.icon != "none") {
-          lastIcon[ws.device] = msg.data.icon;
-        }
-
-        const broadcastMsg = { type: msg.type, data: { ...msg.data } };
-        if (
-          !["explorer", "searchhost", "taskmgr"].includes(
-            msg.data.app.toLowerCase(),
-          )
-        ) {
-          lastActivity[ws.device] = broadcastMsg.data;
-        }
-        lastActivity[ws.device].timestamp = new Date();
-
-        if (ws.device == "ALIMAD-PC") {
-          setStatus({ windowName: msg.data.app, status: msg.data.title });
-        }
-        wss.clients.forEach((c) => {
-          if (c !== ws && c.readyState === WebSocket.OPEN) {
-            if (!c.synced) {
-              broadcastMsg.data.icon = lastIcon[ws.device];
-              broadcastMsg.synced = true;
-              broadcastMsg.online = producerSocket;
-              c.synced = true;
-            } else {
-              delete broadcastMsg.data.icon;
-            }
-            c.send(JSON.stringify(broadcastMsg));
-          }
-        });
-      }
-    }
-  });
-
-  ws.on("close", () => {
-    if (producerSocket.includes(ws.device)) {
-      producerSocket = producerSocket.filter((e) => e != ws.device);
-      actAuthed = actAuthed.filter((e) => ws.ipA != e);
-      if (ws.device == "ALIMAD-PC") {
-        let la = lastActivity["ALIMAD-PC"];
-        setStatus(
-          {
-            windowName: "offline",
-            status:
-              "Last seen " +
-              new Date(la.timestamp).toUTCString() +
-              " on " +
-              la.title,
-          },
-          true,
-        );
-      }
-      wss.clients.forEach((c) => {
-        if (c.produceSub && c.readyState === WebSocket.OPEN) {
-          c.send(
-            JSON.stringify({
-              type: "offline",
-              data: lastActivity,
-              device: ws.device,
-            }),
-          );
-        }
-      });
-    }
-    actConnected = actConnected.filter((e) => ws.ipA != e);
-    wss.clients.forEach((c) => {
-      if (c.produceSub && c.readyState === WebSocket.OPEN) {
-        c.send(
-          JSON.stringify({
-            type: "new",
-            clients: clientCount(),
-          }),
-        );
-      }
-    });
-  });
-
-  ws.send(JSON.stringify({ type: "welcome", role: "producer" }));
-}
-
 function logEvent(...args) {
   if (LOG) console.log(new Date().toISOString(), "-", ...args);
 }
+
 function clientIP(req) {
   return (
     JSON.stringify(req.headers["x-forwarded-for"]) ||
@@ -376,14 +32,17 @@ function clientIP(req) {
     req.socket.remoteAddress
   );
 }
+
 function ensureChan(name) {
   if (!channels.has(name)) channels.set(name, new Set());
   return channels.get(name);
 }
+
 function ensureChanState(name) {
   if (!channelState.has(name)) channelState.set(name, {});
   return channelState.get(name);
 }
+
 function parseChannels(chField) {
   if (!chField) return [];
   if (typeof chField === "string" && chField.trim().startsWith("[")) {
@@ -395,10 +54,12 @@ function parseChannels(chField) {
   }
   return Array.isArray(chField) ? chField : [String(chField)];
 }
+
 function subscribe(ws, name) {
   ensureChan(name).add(ws);
   clients.get(ws).subscriptions.add(name);
 }
+
 function unsubscribe(ws, name) {
   const set = channels.get(name);
   if (!set) return;
@@ -406,6 +67,7 @@ function unsubscribe(ws, name) {
   clients.get(ws).subscriptions.delete(name);
   if (!set.size) channels.delete(name);
 }
+
 function broadcast(fromWs, chNames, payload) {
   const sent = new Set();
   for (const ch of chNames) {
@@ -430,7 +92,6 @@ function broadcast(fromWs, chNames, payload) {
 function handleClient(ws, req) {
   const ip = clientIP(req);
 
-  // Enforce single connection per IP
   for (const [oldWs, oldInfo] of clients.entries()) {
     if (oldInfo.ip === ip) {
       logEvent("Closing duplicate connection for IP:", ip);
@@ -521,7 +182,7 @@ function handleClient(ws, req) {
         } else if (m.action === "remove") {
           (Array.isArray(m.data) ? m.data : []).forEach((k) => delete state[k]);
         }
-        // If single channel, return just the state. If multiple, we'll return an map.
+        
         if (chs.length === 1) stateResult = state;
         else {
           if (!stateResult) stateResult = {};
